@@ -1,94 +1,158 @@
 name: Build IPA
+
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-latest
-    permissions:
-      contents: read
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: Prepare source
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Unpack source.zip and normalize repo (first run only)
+        if: ${{ hashFiles('source.zip') != '' }}
         run: |
-          mkdir -p BuildApp
-          if [ -f source.zip ]; then
-            echo "Unzipping source..."
-            unzip -o source.zip -d BuildApp/
-          elif [ -d src ]; then
-            echo "Copying src/..."
-            cp -r src/* BuildApp/ 2>/dev/null || true
+          set -euo pipefail
+          echo "Unpacking source.zip into repo root..."
+          unzip -q -o source.zip -d . -x '__MACOSX/*'
+          rm -rf __MACOSX source.zip
+          find . -name '._*' -not -path './.git/*' -delete
+          echo "Patching app.json (bundle identifier + build number)..."
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("app.json", "utf8"));
+            cfg.expo.name = "Dynuts";
+            cfg.expo.ios = cfg.expo.ios || {};
+            cfg.expo.ios.bundleIdentifier = "com.webrap.dynuts";
+            cfg.expo.ios.buildNumber = "1.0.2";
+            fs.writeFileSync("app.json", JSON.stringify(cfg, null, 2) + "\n");
+          '
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Unpack Expo source into repo root, fix app.json for iOS build"
+            git push origin HEAD:main
           fi
-          echo "Swift files:"
-          find BuildApp -name "*.swift"
-      
-      - name: Compile with swiftc
+
+      - name: Install dependencies
         run: |
-          SWIFT_FILES=$(find BuildApp -name "*.swift" | sort)
-          if [ -z "$SWIFT_FILES" ]; then
-            echo "ERROR: No Swift files found!"
+          set -euo pipefail
+          if [ -f bun.lock ]; then
+            bun install --frozen-lockfile || {
+              echo "bun install failed, falling back to npm install"
+              rm -rf node_modules
+              npm install --no-audit --no-fund
+            }
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Expo prebuild (iOS)
+        run: npx expo prebuild --platform ios --no-install --clean
+        env:
+          CI: "1"
+
+      - name: CocoaPods install
+        run: |
+          set -euo pipefail
+          if ! command -v pod >/dev/null 2>&1; then
+            echo "CocoaPods not found, installing..."
+            brew install cocoapods
+          fi
+          pod --version
+          cd ios
+          pod install
+
+      - name: Build unsigned app (xcodebuild)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace ios/Dynuts.xcworkspace \
+            -scheme Dynuts \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build 2>&1 | tee xcodebuild.log | tail -n 120
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/Dynuts.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: $APP_PATH not found"
+            find build -maxdepth 4 -name "*.app" || true
             exit 1
           fi
-          echo "Files to compile:"
-          echo "$SWIFT_FILES"
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "SDK: $SDK_PATH"
-          swiftc --version
-          echo "--- Compiling (errors will show below) ---"
-          # shellcheck disable=SC2086
-          swiftc -parse-as-library -target arm64-apple-ios17.0 -sdk "$SDK_PATH" -o BuildAppBinary $SWIFT_FILES -framework Foundation -framework UIKit -framework SwiftUI
-          echo "Exit code: $?"
-          ls -lh BuildAppBinary
-          file BuildAppBinary
-      
-      - name: Package IPA
-        run: |
-          APP_NAME="BuildApp"
-          BUNDLE_ID="com.buildbox.app"
-          
-          # Create app bundle
-          mkdir -p "$APP_NAME.app"
-          cp BuildAppBinary "$APP_NAME.app/$APP_NAME"
-          
-          # Create Info.plist
-          cat > "$APP_NAME.app/Info.plist" << 'PLISTEOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleIdentifier</key>
-            <string>com.buildbox.app</string>
-            <key>CFBundleName</key>
-            <string>BuildApp</string>
-            <key>CFBundleExecutable</key>
-            <string>BuildApp</string>
-            <key>CFBundleVersion</key>
-            <string>1.0.0</string>
-            <key>CFBundleShortVersionString</key>
-            <string>1.0.0</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>LSRequiresIPhoneOS</key>
-            <true/>
-            <key>UILaunchScreen</key>
-            <dict/>
-            <key>UISupportedInterfaceOrientations</key>
-            <array>
-              <string>UIInterfaceOrientationPortrait</string>
-            </array>
-          </dict>
-          </plist>
-          PLISTEOF
-          
-          # Package as IPA
+          rm -rf Payload Dynuts-unsigned.ipa
           mkdir -p Payload
-          cp -r "$APP_NAME.app" Payload/
-          zip -r BuildApp-unsigned.ipa Payload/
-          echo "IPA created:"
-          ls -lh *.ipa
-      
-      - name: Upload IPA
+          cp -R "$APP_PATH" Payload/
+          zip -qry Dynuts-unsigned.ipa Payload
+          rm -rf Payload
+          ls -lh Dynuts-unsigned.ipa
+          unzip -l Dynuts-unsigned.ipa | head -n 20
+
+      - name: Verify binary is arm64 and unsigned
+        run: |
+          set -euo pipefail
+          rm -rf verify && mkdir verify
+          unzip -q Dynuts-unsigned.ipa -d verify
+          BIN="verify/Payload/Dynuts.app/Dynuts"
+          test -f "$BIN"
+          lipo -info "$BIN"
+          lipo -archs "$BIN" | grep -qw arm64
+          if codesign -dv "$BIN" 2>&1 | grep -q "code object is not signed"; then
+            echo "Binary is unsigned: OK"
+          else
+            codesign -dv "$BIN" 2>&1 || true
+          fi
+          rm -rf verify
+
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-ipa
-          path: BuildApp-unsigned.ipa
+          name: Dynuts-unsigned-ipa
+          path: Dynuts-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ipa-${{ github.run_number }}
+          name: Dynuts unsigned IPA ${{ github.run_number }}
+          body: |
+            Unsigned arm64 IPA for Dynuts (version 1.0.2).
+            Bundle ID: com.webrap.dynuts
+            Built from commit ${{ github.sha }}.
+            Sign with your own certificate before installing.
+          files: Dynuts-unsigned.ipa
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
